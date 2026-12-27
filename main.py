@@ -1,252 +1,460 @@
 import math
 import os
-import sys
 
 
-def _minimum_cover_size(n_elem, given):
-    everything = (1 << n_elem) - 1
-    reachable = 0
-    for bits in given:
-        reachable |= bits
-    if reachable != everything:
+def _minimum(n_elem, given_sets):
+    whole = (1 << n_elem) - 1
+    seen_any = 0
+    for mask in given_sets:
+        seen_any |= mask
+    if seen_any != whole:
         return -1
-
-    unique = []
-    seen = set()
-    for bits in given:
-        if bits and bits not in seen:
-            seen.add(bits)
-            unique.append(bits)
-    if everything in seen:
+    distinct = list(dict.fromkeys(m for m in given_sets if m))
+    if whole in distinct:
         return 1
-
-    # Larger sets first; a set contained in one already kept can be dropped,
-    # since swapping it for the larger set never hurts a cover.
-    unique.sort(key=lambda z: z.bit_count(), reverse=True)
-    useful = []
-    for cand in unique:
-        swallowed = False
-        for kept_bits in useful:
-            if cand | kept_bits == kept_bits:
-                swallowed = True
+    distinct.sort(key=lambda m: (-m.bit_count(), m))
+    kept = []
+    kept_sizes = []
+    for mask in distinct:
+        size = mask.bit_count()
+        buried = False
+        for other, other_size in zip(kept, kept_sizes):
+            if other_size == size:
                 break
-        if not swallowed:
-            useful.append(cand)
+            if mask | other == other:
+                buried = True
+                break
+        if not buried:
+            kept.append(mask)
+            kept_sizes.append(size)
+    masks = kept
+    n_masks = len(masks)
 
-    # Sets covering each element, inheriting the size ordering above.
-    sets_of = [[] for _ in range(n_elem)]
-    union_of = [0] * n_elem
-    for pos, bits in enumerate(useful):
-        probe = bits
-        while probe:
-            low = probe & -probe
-            elem = low.bit_length() - 1
-            sets_of[elem].append(pos)
-            union_of[elem] |= bits
-            probe ^= low
+    freq_first = [0] * n_elem
+    for mask in masks:
+        rest = mask
+        while rest:
+            bit = rest & -rest
+            freq_first[bit.bit_length() - 1] += 1
+            rest ^= bit
+    order_elems = sorted(range(n_elem), key=lambda e: (freq_first[e], e))
+    new_index = [0] * n_elem
+    for place, elem in enumerate(order_elems):
+        new_index[elem] = place
+    relabelled = []
+    for mask in masks:
+        shifted = 0
+        rest = mask
+        while rest:
+            bit = rest & -rest
+            shifted |= 1 << new_index[bit.bit_length() - 1]
+            rest ^= bit
+        relabelled.append(shifted)
+    masks = relabelled
+    masks.sort(key=lambda m: -m.bit_count())
 
-    rare_first = sorted(range(n_elem), key=lambda e: (len(sets_of[e]), e))
+    covering = [[] for _ in range(n_elem)]
+    covering_pos = [[] for _ in range(n_elem)]
+    union_cover = [0] * n_elem
+    for pos, mask in enumerate(masks):
+        rest = mask
+        while rest:
+            bit = rest & -rest
+            elem = bit.bit_length() - 1
+            covering[elem].append(mask)
+            covering_pos[elem].append(pos)
+            union_cover[elem] |= mask
+            rest ^= bit
+    freq = [len(x) for x in covering]
+    sizes_desc = [m.bit_count() for m in masks]
+    pref_sums = [0]
+    for sz in sizes_desc:
+        pref_sums.append(pref_sums[-1] + sz)
+    low = 1
+    while pref_sums[low] < n_elem:
+        low += 1
+    blocked_mask = 0
+    pack_count = 0
+    for elem in range(n_elem):
+        if not union_cover[elem] & blocked_mask:
+            blocked_mask |= 1 << elem
+            pack_count += 1
+    if pack_count > low:
+        low = pack_count
+    large_case = n_elem > 24 and n_masks > 24
+    if large_case:
+        left_over = whole
+        dyn_count = 0
+        while left_over:
+            pick_elem = -1
+            pick_key = None
+            probe = left_over
+            while probe:
+                bit = probe & -probe
+                elem = bit.bit_length() - 1
+                probe ^= bit
+                key = ((union_cover[elem] & left_over).bit_count(), freq[elem], elem)
+                if pick_key is None or key < pick_key:
+                    pick_key = key
+                    pick_elem = elem
+            dyn_count += 1
+            left_over &= ~union_cover[pick_elem]
+        if dyn_count > low:
+            low = dyn_count
+        for cap in (2, 3, 4):
+            load = [0] * n_masks
+            taken = 0
+            for elem in range(n_elem):
+                okay = True
+                for pos in covering_pos[elem]:
+                    if load[pos] >= cap:
+                        okay = False
+                        break
+                if okay:
+                    taken += 1
+                    for pos in covering_pos[elem]:
+                        load[pos] += 1
+            cand_low = -(-taken // cap)
+            if cand_low > low:
+                low = cand_low
+    widest_sizes = [covering[e][0].bit_count() for e in range(n_elem)]
+    common = math.lcm(*set(widest_sizes))
+    weight_total = 0
+    for a in widest_sizes:
+        weight_total += common // a
+    frac_low = -(-weight_total // common)
+    if frac_low > low:
+        low = frac_low
 
-    descending_sizes = sorted((b.bit_count() for b in useful), reverse=True)
-    size_prefix = [0]
-    for sz in descending_sizes:
-        size_prefix.append(size_prefix[-1] + sz)
-    lower = 1
-    while size_prefix[lower] < n_elem:
-        lower += 1
-
-    # Pairwise disjoint (in terms of shared sets) elements need distinct sets.
-    blocked = 0
-    packed = 0
-    for elem in rare_first:
-        if not (blocked >> elem) & 1:
-            packed += 1
-            blocked |= union_of[elem]
-    if packed > lower:
-        lower = packed
-
-    # Relaxed packings: take elements greedily (rarest first) while keeping
-    # every set's load below a cap.  A cover by k sets then needs
-    # k * cap >= taken, because no set holds more than cap chosen elements.
-    for cap in (2, 3, 4):
-        load = [0] * len(useful)
-        taken = 0
-        for elem in rare_first:
-            idxs = sets_of[elem]
-            if all(load[i] < cap for i in idxs):
-                taken += 1
-                for i in idxs:
-                    load[i] += 1
-        bound_cap = (taken + cap - 1) // cap
-        if bound_cap > lower:
-            lower = bound_cap
-
-    # A second disjoint packing, built greedily: repeatedly take the element
-    # whose union of covering sets blocks the fewest remaining elements.
-    leftovers = everything
-    packed_dyn = 0
-    while leftovers:
-        chosen_elem = -1
-        chosen_key = None
-        probe = leftovers
-        while probe:
-            low_bit = probe & -probe
-            cand_elem = low_bit.bit_length() - 1
-            key = ((union_of[cand_elem] & leftovers).bit_count(),
-                   len(sets_of[cand_elem]), cand_elem)
-            if chosen_key is None or key < chosen_key:
-                chosen_key = key
-                chosen_elem = cand_elem
-            probe ^= low_bit
-        packed_dyn += 1
-        leftovers &= ~union_of[chosen_elem]
-    if packed_dyn > lower:
-        lower = packed_dyn
-
-    # Fractional dual bound.  Give element e weight 1 / a_e, where a_e is the
-    # largest size of a set covering e.  Any single set S then has total
-    # weight at most |S| / |S| = 1 (each a_e >= |S| for e in S), so a cover
-    # needs at least the total weight, rounded up.  Use an exact integer
-    # scale (the lcm of the distinct a_e values) unless it grows too large.
-    widest = [max(useful[i].bit_count() for i in sets_of[e])
-              for e in range(n_elem)]
-    scale = 1
-    scale_ok = True
-    for val in set(widest):
-        scale = scale * val // math.gcd(scale, val)
-        if scale > 10 ** 30:
-            scale_ok = False
-            break
-    if scale_ok:
-        weighted = 0
-        for val in widest:
-            weighted += scale // val
-        bound_frac = -(-weighted // scale)
-        if bound_frac > lower:
-            lower = bound_frac
-
-    # Greedy cover as an initial upper bound.
-    remaining = everything
-    upper = 0
-    while remaining:
+    uncovered = whole
+    high = 0
+    biggest = sizes_desc[0]
+    while uncovered:
         best_gain = -1
-        best_bits = 0
-        for bits in useful:
-            gain = (bits & remaining).bit_count()
+        best_mask = 0
+        for mask in masks:
+            gain = (mask & uncovered).bit_count()
             if gain > best_gain:
                 best_gain = gain
-                best_bits = bits
-        remaining &= ~best_bits
-        upper += 1
-    if lower >= upper:
-        return upper
+                best_mask = mask
+                if gain == biggest:
+                    break
+        uncovered &= ~best_mask
+        high += 1
+    if low >= high:
+        return high
 
-    cover_sets = [[useful[i] for i in idxs] for idxs in sets_of]
+    if large_case:
+        elem_weight = [(1024 // a) * 8 // f for a, f in zip(widest_sizes, freq)]
+        set_weight = {}
+        for mask in masks:
+            acc = 0
+            rest = mask
+            while rest:
+                bit = rest & -rest
+                acc += elem_weight[bit.bit_length() - 1]
+                rest ^= bit
+            set_weight[mask] = acc
+        for elem in range(n_elem):
+            covering[elem].sort(key=lambda m: (-set_weight[m], -m.bit_count(), m))
 
-    def first_open(rem):
-        for elem in rare_first:
-            if (rem >> elem) & 1:
-                return elem
-        return -1
+    top_size = sizes_desc[0]
+    scan_lists = [()] * (top_size + 2)
+    tally = [0] * (top_size + 2)
+    for sz in sizes_desc:
+        tally[sz] += 1
+    running = 0
+    reach = [0] * (top_size + 2)
+    for sz in range(top_size, 0, -1):
+        running += tally[sz]
+        reach[sz] = running
+    mask_tuple = tuple(masks)
+    for need_sz in range(1, top_size + 1):
+        scan_lists[need_sz] = mask_tuple[:reach[need_sz]]
 
-    def feasible(rem, allowance, dead):
-        if not rem:
+    n_pref = len(pref_sums)
+    pref2 = pref_sums[2] if n_pref > 2 else 1 << 30
+    pref3 = pref_sums[3] if n_pref > 3 else 1 << 30
+
+    def feasible(left, allowance, dead, cover_lists=covering, pref_sums=pref_sums,
+                 scan_lists=scan_lists, top=top_size, npref=n_pref, pref2=pref2, pref3=pref3):
+        if not left:
             return True
-        known = dead.get(rem)
-        if known is not None and known >= allowance:
-            return False
-        missing = rem.bit_count()
-        if allowance < len(size_prefix) and size_prefix[allowance] < missing:
-            dead[rem] = allowance
+        use_dead = allowance >= 4
+        seen_at = -1
+        if use_dead:
+            seen_at = dead.get(left, -1)
+            if seen_at >= allowance:
+                return False
+        missing = left.bit_count()
+        if allowance < npref and pref_sums[allowance] < missing:
+            if use_dead and allowance > seen_at:
+                dead[left] = allowance
             return False
         if allowance == 1:
-            elem = first_open(rem)
-            for bits in cover_sets[elem]:
-                if bits & rem == rem:
+            elem = (left & -left).bit_length() - 1
+            for mask in cover_lists[elem]:
+                if mask & left == left:
                     return True
-            dead[rem] = allowance
+            if use_dead and allowance > seen_at:
+                dead[left] = allowance
             return False
-        # One set must clear at least the average share of what is left.
-        quota = (missing + allowance - 1) // allowance
-        top_gain = 0
-        for bits in useful:
-            gain = (bits & rem).bit_count()
-            if gain > top_gain:
-                top_gain = gain
-                if top_gain >= quota:
-                    break
-        if top_gain < quota:
-            dead[rem] = allowance
-            return False
-        elem = first_open(rem)
-        gains = []
-        for bits in cover_sets[elem]:
-            gain = bits & rem
-            weaker = False
-            for kept_gain in gains:
-                if gain | kept_gain == kept_gain:
-                    weaker = True
-                    break
-            if not weaker:
-                gains.append(gain)
-        gains.sort(key=lambda z: z.bit_count(), reverse=True)
-        if allowance == 2:
-            # With two sets left, the second set must finish the job alone;
-            # test that directly instead of recursing into the size-1 case.
-            for gain in gains:
-                rest = rem ^ gain
-                if not rest:
+        if allowance == 3:
+            need = (missing + 2) // 3
+            if need > top:
+                return False
+            best = 0
+            for mask in scan_lists[need]:
+                gain = (mask & left).bit_count()
+                if gain > best:
+                    best = gain
+                    if best >= need:
+                        break
+            if best < need:
+                return False
+            elem = (left & -left).bit_length() - 1
+            choices = []
+            for mask in cover_lists[elem]:
+                part = mask & left
+                dominated = False
+                for kept_part in choices:
+                    if part | kept_part == kept_part:
+                        dominated = True
+                        break
+                if not dominated:
+                    choices.append(part)
+            for part in choices:
+                rest1 = left ^ part
+                if not rest1:
                     return True
-                elem2 = first_open(rest)
-                for bits2 in cover_sets[elem2]:
-                    if bits2 & rest == rest:
+                miss1 = rest1.bit_count()
+                if pref2 < miss1:
+                    continue
+                need2 = (miss1 + 1) // 2
+                if need2 > top:
+                    continue
+                best2 = 0
+                for mask in scan_lists[need2]:
+                    gain2 = (mask & rest1).bit_count()
+                    if gain2 > best2:
+                        best2 = gain2
+                        if best2 >= need2:
+                            break
+                if best2 < need2:
+                    continue
+                elem2 = (rest1 & -rest1).bit_length() - 1
+                choices2 = []
+                for mask in cover_lists[elem2]:
+                    part2 = mask & rest1
+                    dominated = False
+                    for kept_part in choices2:
+                        if part2 | kept_part == kept_part:
+                            dominated = True
+                            break
+                    if not dominated:
+                        choices2.append(part2)
+                for part2 in choices2:
+                    rest2 = rest1 ^ part2
+                    if not rest2:
                         return True
-            dead[rem] = allowance
+                    elem3 = (rest2 & -rest2).bit_length() - 1
+                    for mask in cover_lists[elem3]:
+                        if mask & rest2 == rest2:
+                            return True
             return False
-        for gain in gains:
-            if feasible(rem ^ gain, allowance - 1, dead):
+        if allowance == 2:
+            need = (missing + 1) // 2
+            if need > top:
+                return False
+            best = 0
+            for mask in scan_lists[need]:
+                gain = (mask & left).bit_count()
+                if gain > best:
+                    best = gain
+                    if best >= need:
+                        break
+            if best < need:
+                return False
+            elem = (left & -left).bit_length() - 1
+            choices = []
+            for mask in cover_lists[elem]:
+                part = mask & left
+                dominated = False
+                for kept_part in choices:
+                    if part | kept_part == kept_part:
+                        dominated = True
+                        break
+                if not dominated:
+                    choices.append(part)
+            for part in choices:
+                rest1 = left ^ part
+                if not rest1:
+                    return True
+                elem2 = (rest1 & -rest1).bit_length() - 1
+                for mask in cover_lists[elem2]:
+                    if mask & rest1 == rest1:
+                        return True
+            return False
+        if allowance == 4:
+            need = (missing + 3) // 4
+            if need > top:
+                if allowance > seen_at:
+                    dead[left] = allowance
+                return False
+            best = 0
+            for mask in scan_lists[need]:
+                gain = (mask & left).bit_count()
+                if gain > best:
+                    best = gain
+                    if best >= need:
+                        break
+            if best < need:
+                if allowance > seen_at:
+                    dead[left] = allowance
+                return False
+            elem = (left & -left).bit_length() - 1
+            choices = []
+            for mask in cover_lists[elem]:
+                part = mask & left
+                dominated = False
+                for kept_part in choices:
+                    if part | kept_part == kept_part:
+                        dominated = True
+                        break
+                if not dominated:
+                    choices.append(part)
+            choices.sort(key=int.bit_count, reverse=True)
+            for part4 in choices:
+                rest3 = left ^ part4
+                if not rest3:
+                    return True
+                miss3 = rest3.bit_count()
+                if pref3 < miss3:
+                    continue
+                need3 = (miss3 + 2) // 3
+                if need3 > top:
+                    continue
+                best3 = 0
+                for mask in scan_lists[need3]:
+                    gain3 = (mask & rest3).bit_count()
+                    if gain3 > best3:
+                        best3 = gain3
+                        if best3 >= need3:
+                            break
+                if best3 < need3:
+                    continue
+                elem3 = (rest3 & -rest3).bit_length() - 1
+                choices3 = []
+                for mask in cover_lists[elem3]:
+                    part3 = mask & rest3
+                    dominated = False
+                    for kept_part in choices3:
+                        if part3 | kept_part == kept_part:
+                            dominated = True
+                            break
+                    if not dominated:
+                        choices3.append(part3)
+                for part3 in choices3:
+                    rest2 = rest3 ^ part3
+                    if not rest2:
+                        return True
+                    miss2 = rest2.bit_count()
+                    if pref2 < miss2:
+                        continue
+                    need2 = (miss2 + 1) // 2
+                    if need2 > top:
+                        continue
+                    best2 = 0
+                    for mask in scan_lists[need2]:
+                        gain2 = (mask & rest2).bit_count()
+                        if gain2 > best2:
+                            best2 = gain2
+                            if best2 >= need2:
+                                break
+                    if best2 < need2:
+                        continue
+                    elem2 = (rest2 & -rest2).bit_length() - 1
+                    choices2 = []
+                    for mask in cover_lists[elem2]:
+                        part2 = mask & rest2
+                        dominated = False
+                        for kept_part in choices2:
+                            if part2 | kept_part == kept_part:
+                                dominated = True
+                                break
+                        if not dominated:
+                            choices2.append(part2)
+                    for part2 in choices2:
+                        rest1 = rest2 ^ part2
+                        if not rest1:
+                            return True
+                        elem1 = (rest1 & -rest1).bit_length() - 1
+                        for mask in cover_lists[elem1]:
+                            if mask & rest1 == rest1:
+                                return True
+            if allowance > seen_at:
+                dead[left] = allowance
+            return False
+        elem = (left & -left).bit_length() - 1
+        choices = []
+        for mask in cover_lists[elem]:
+            part = mask & left
+            dominated = False
+            for kept_part in choices:
+                if part | kept_part == kept_part:
+                    dominated = True
+                    break
+            if not dominated:
+                choices.append(part)
+        choices.sort(key=int.bit_count, reverse=True)
+        for part in choices:
+            if feasible(left ^ part, allowance - 1, dead):
                 return True
-        dead[rem] = allowance
+        if allowance > seen_at:
+            dead[left] = allowance
         return False
 
-    dead_ends = {}
-    for trial in range(lower, upper):
-        if feasible(everything, trial, dead_ends):
+    dead = {}
+    for trial in range(low, high):
+        if feasible(whole, trial, dead):
             return trial
-    return upper
+    return high
 
 
 def main():
     src_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
     dst_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
-    names = sorted(n for n in os.listdir(src_dir) if n.endswith(".in"))
-    if not names:
-        names = sorted(os.listdir(src_dir))
-    src_name = names[0]
+    entries = sorted(n for n in os.listdir(src_dir) if n.endswith(".in"))
+    if not entries:
+        entries = sorted(os.listdir(src_dir))
+    src_name = entries[0]
     with open(os.path.join(src_dir, src_name), "rb") as fh:
-        numbers = list(map(int, fh.read().split()))
-    results = []
-    if numbers:
-        cursor = 1
-        for _ in range(numbers[0]):
-            n_elem = numbers[cursor]
-            n_sets = numbers[cursor + 1]
-            cursor += 2
-            masks = []
-            for _s in range(n_sets):
-                width = numbers[cursor]
-                cursor += 1
+        data = fh.read()
+    values = list(map(int, data.split()))
+    answers = []
+    if values:
+        pos = 1
+        total_cases = values[0]
+        single_bits = [1 << e for e in range(64)]
+        for _case in range(total_cases):
+            n_u = values[pos]
+            n_m = values[pos + 1]
+            pos += 2
+            subsets = []
+            for _s in range(n_m):
+                width = values[pos]
+                pos += 1
                 mask = 0
-                for off in range(width):
-                    mask |= 1 << numbers[cursor + off]
-                cursor += width
-                masks.append(mask)
-            results.append(str(_minimum_cover_size(n_elem, masks)))
+                for _off in range(width):
+                    mask |= single_bits[values[pos + _off]]
+                pos += width
+                subsets.append(mask)
+            answers.append(str(_minimum(n_u, subsets)))
     os.makedirs(dst_dir, exist_ok=True)
     stem = src_name[:-3] if src_name.endswith(".in") else src_name
-    payload = "".join(line + "\n" for line in results).encode()
+    out_bytes = "".join(line + "\n" for line in answers).encode()
     with open(os.path.join(dst_dir, stem + ".out"), "wb") as fh:
-        fh.write(payload)
+        fh.write(out_bytes)
 
 
 if __name__ == "__main__":
